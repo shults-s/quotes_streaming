@@ -1,0 +1,24 @@
+[package]
+name = "quotes_streaming"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "client"
+path = "src/bin/client.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
+log = "0.4.35"
+rand = "0.10.5"
+simple_logger = "5.2.0"
+thiserror = "2.0.21"
