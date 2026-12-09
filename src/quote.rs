@@ -1,15 +1,21 @@
-use std::error::Error;
-use std::fmt::Display;
 use std::num::{ParseFloatError, ParseIntError};
+use thiserror::Error;
 
 const STOCK_QUOTE_FIELDS_NUM: usize = 4;
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum StockQuoteError {
+    #[error("Invalid number of quote fields. Expected {STOCK_QUOTE_FIELDS_NUM}, given {0}.")]
     InvalidNumberOfFields(usize),
-    InvalidPrice(ParseFloatError),
-    InvalidVolume(ParseIntError),
-    InvalidTimestamp(ParseIntError),
+
+    #[error("Invalid quote price '{0}'.")]
+    InvalidPrice(String, #[source] ParseFloatError),
+
+    #[error("Invalid quote volume '{0}'.")]
+    InvalidVolume(String, #[source] ParseIntError),
+
+    #[error("Invalid quote timestamp '{0}'.")]
+    InvalidTimestamp(String, #[source] ParseIntError),
 }
 
 #[derive(Debug, Clone)]
@@ -38,15 +44,15 @@ impl StockQuote {
 
         let price = fields[1]
             .parse::<f64>()
-            .map_err(StockQuoteError::InvalidPrice)?;
+            .map_err(|e| StockQuoteError::InvalidPrice(fields[1].into(), e))?;
 
         let volume = fields[2]
             .parse::<u32>()
-            .map_err(StockQuoteError::InvalidVolume)?;
+            .map_err(|e| StockQuoteError::InvalidVolume(fields[2].into(), e))?;
 
         let timestamp_ms = fields[3]
             .parse::<u64>()
-            .map_err(StockQuoteError::InvalidTimestamp)?;
+            .map_err(|e| StockQuoteError::InvalidTimestamp(fields[3].into(), e))?;
 
         Ok(Self {
             ticker,
@@ -54,30 +60,5 @@ impl StockQuote {
             volume,
             timestamp_ms,
         })
-    }
-}
-
-impl Display for StockQuoteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidNumberOfFields(n) => write!(
-                f,
-                "Invalid number of fields. Expected {}, given {}.",
-                STOCK_QUOTE_FIELDS_NUM, n
-            ),
-            Self::InvalidPrice(_) => write!(f, "Invalid price."),
-            Self::InvalidVolume(_) => write!(f, "Invalid volume."),
-            Self::InvalidTimestamp(_) => write!(f, "Invalid timestamp."),
-        }
-    }
-}
-
-impl Error for StockQuoteError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::InvalidNumberOfFields(_) => None,
-            Self::InvalidPrice(e) => Some(e),
-            Self::InvalidVolume(e) | Self::InvalidTimestamp(e) => Some(e),
-        }
     }
 }
