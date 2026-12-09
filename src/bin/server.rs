@@ -20,6 +20,8 @@ struct ServerArgs {
 fn main() -> anyhow::Result<()> {
     let args = ServerArgs::parse();
 
+    simple_logger::init()?;
+
     let is_running = reg_irq_handler()?;
 
     Ok(())
