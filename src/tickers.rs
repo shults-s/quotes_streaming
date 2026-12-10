@@ -3,7 +3,7 @@ use std::io::BufRead;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum TickerStorageError {
+pub enum TickerCatalogError {
     #[error("No tickers found.")]
     EmptyStorage,
 
@@ -11,29 +11,22 @@ pub enum TickerStorageError {
     ReadError(#[from] std::io::Error),
 }
 
-pub struct TickerStorage {
+pub struct TickerCatalog {
     tickers: HashSet<String>,
 }
 
-impl TickerStorage {
-    pub fn load(src: impl BufRead) -> Result<Self, TickerStorageError> {
-        // let mut tickers = HashSet::new();
-        // for line in src.lines() {
-        //     let line = line?;
-        //     let line = line.trim();
-        //     if !line.is_empty() {
-        //         tickers.insert(line.into());
-        //     }
-        // }
-        let tickers = Self::load_impl(src)?;
-        if tickers.len() == 0 {
-            return Err(TickerStorageError::EmptyStorage);
+impl TickerCatalog {
+    pub fn load(reader: impl BufRead) -> Result<Self, TickerCatalogError> {
+        let tickers = Self::load_impl(reader)?;
+        if tickers.is_empty() {
+            return Err(TickerCatalogError::EmptyStorage);
         }
         Ok(Self { tickers })
     }
 
-    fn load_impl(src: impl BufRead) -> std::io::Result<HashSet<String>> {
-        src.lines()
+    fn load_impl(reader: impl BufRead) -> std::io::Result<HashSet<String>> {
+        reader
+            .lines()
             .filter_map(|line_res| match line_res {
                 Ok(ticker) => {
                     let ticker = ticker.trim();
@@ -52,12 +45,11 @@ impl TickerStorage {
         self.tickers.contains(ticker)
     }
 
-    pub fn get_missing<'a>(&self, tickers: &[&'a str]) -> Option<Vec<&'a str>> {
-        let missing: Vec<&'a str> = tickers
+    pub fn get_missing(&self, tickers: &[String]) -> Option<Vec<String>> {
+        let missing = tickers
             .iter()
-            .copied()
-            .filter(|&ticker| !self.tickers.contains(ticker))
-            .collect();
+            .filter_map(|t| (!self.tickers.contains(t)).then_some(t.clone()))
+            .collect::<Vec<_>>();
         (!missing.is_empty()).then_some(missing)
     }
 }

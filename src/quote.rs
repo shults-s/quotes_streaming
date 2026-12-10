@@ -8,6 +8,9 @@ pub enum StockQuoteError {
     #[error("Invalid number of quote fields. Expected {STOCK_QUOTE_FIELDS_NUM}, given {0}.")]
     InvalidNumberOfFields(usize),
 
+    #[error("Empty quote ticker.")]
+    EmptyTicker,
+
     #[error("Invalid quote price '{0}'.")]
     InvalidPrice(String, #[source] ParseFloatError),
 
@@ -41,6 +44,9 @@ impl StockQuote {
         }
 
         let ticker = fields[0].trim().to_string();
+        if ticker.is_empty() {
+            return Err(StockQuoteError::EmptyTicker);
+        }
 
         let price = fields[1]
             .parse::<f64>()

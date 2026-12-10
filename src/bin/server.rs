@@ -1,5 +1,5 @@
 use clap::Parser;
-use quotes_streaming::utils::reg_irq_handler;
+use quotes_streaming::utils::reg_sigint_handler;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
 
     simple_logger::init()?;
 
-    let is_running = reg_irq_handler()?;
+    let is_running = reg_sigint_handler()?;
 
     Ok(())
 }
