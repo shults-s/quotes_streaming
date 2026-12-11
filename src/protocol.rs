@@ -95,7 +95,7 @@ pub fn parse_command_request(
                 return Err(CommandParsingError::EmptyTickers);
             };
 
-            if let Some(missing) = cat.get_missing(&tickers) {
+            if let Some(missing) = cat.find_missing(&tickers) {
                 return Err(CommandParsingError::UnknownTickers(missing));
             }
 
