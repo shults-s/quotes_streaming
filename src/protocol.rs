@@ -1,10 +1,15 @@
 use crate::quote::{StockQuote, StockQuoteError};
 use crate::tickers::TickerCatalog;
-use std::net::SocketAddr;
+use const_format::formatcp;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use thiserror::Error;
 
-pub const SERVER_DEFAULT_ADDR: &str = "0.0.0.0:333";
+pub const SERVER_DEFAULT_PORT: u16 = 333;
+pub const SERVER_DEFAULT_ADDR_STR: &str = formatcp!("0.0.0.0:{SERVER_DEFAULT_PORT}");
+pub const SERVER_LOCAL_ADDR_STR: &str = formatcp!("127.0.0.1:{SERVER_DEFAULT_PORT}");
+
+pub const CLIENT_DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 pub const PING_INTERVAL_SEC: u8 = 2;
 pub const PING_TIMEOUT_SEC: u8 = 5;
@@ -14,7 +19,7 @@ const STOP_CMD: &str = "STOP";
 
 const PING_MSG: &str = "PING";
 const OK_MSG: &str = "OK";
-const ERR_MSG: &str = "ERR";
+const ERR_MSG_PREFIX: &str = "ERR:";
 
 #[derive(Debug, Error)]
 pub enum CommandParsingError {
@@ -110,6 +115,17 @@ pub fn parse_command_request(
 pub fn build_command_response(res: &Result<Command, CommandParsingError>) -> String {
     match res {
         Ok(_) => format!("{OK_MSG}\n"),
-        Err(e) => format!("{ERR_MSG}: {e}\n"),
+        Err(e) => format!("{ERR_MSG_PREFIX} {e}\n"),
+    }
+}
+
+pub fn parse_command_response(resp: &str) -> Result<String, String> {
+    let resp = resp.trim();
+    if resp.starts_with(OK_MSG) {
+        Ok(resp.into())
+    } else if resp.starts_with(ERR_MSG_PREFIX) {
+        Err(resp.trim_start_matches(ERR_MSG_PREFIX).trim().into())
+    } else {
+        Err(format!("Unknown response '{resp}'."))
     }
 }

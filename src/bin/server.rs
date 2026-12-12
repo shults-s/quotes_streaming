@@ -1,11 +1,13 @@
 use clap::Parser;
 use log::{error, info};
-use quotes_streaming::protocol::SERVER_DEFAULT_ADDR;
+use quotes_streaming::protocol::{
+    Command, SERVER_DEFAULT_ADDR_STR, build_command_response, parse_command_request,
+};
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
 use std::fs::File;
-use std::io::BufReader;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -15,7 +17,7 @@ const INCOMING_POLLING_INT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
-    #[arg(short, long, value_name = "ip:port", default_value = SERVER_DEFAULT_ADDR)]
+    #[arg(short, long, value_name = "ip:port", default_value = SERVER_DEFAULT_ADDR_STR)]
     addr: SocketAddr,
 
     #[arg(
@@ -46,30 +48,59 @@ fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(args.addr)?;
     listener.set_nonblocking(true)?;
 
-    info!("Started listening: {}", args.addr);
+    info!("Started listening commands on {}.", args.addr);
 
     for res in listener.incoming() {
         match res {
-            Ok(stream) => match stream.peer_addr() {
-                Ok(peer) => {
-                    info!("Connection established: {peer}");
+            Ok(stream) => {
+                if let Err(e) = process_command(stream, Arc::clone(&tickers)) {
+                    error!("Failed to process command: {e}")
                 }
-                Err(e) => {
-                    error!("Unable to retrieve peer address: {e}")
-                }
-            },
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if !is_running.load(Ordering::SeqCst) {
-                    info!("Shutdown.");
                     break;
                 }
                 std::thread::sleep(INCOMING_POLLING_INT);
             }
             Err(e) => {
-                error!("Connection failed: {e}")
+                error!("Failed to establish connection: {e}")
             }
         }
     }
+
+    info!("Shutdown.");
+
+    Ok(())
+}
+
+fn process_command(mut stream: TcpStream, tickers: Arc<TickerCatalog>) -> anyhow::Result<()> {
+    let client_addr = stream.peer_addr()?;
+    info!("{client_addr}: Connection established.");
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req = String::new();
+    reader.read_line(&mut req)?;
+
+    let res = parse_command_request(&req, &tickers);
+    match &res {
+        Ok(Command::Stream { udp_addr, tickers }) => {
+            info!(
+                "{client_addr}: Requested streaming tickers '{}' --> {}.",
+                tickers.join("', '"),
+                udp_addr
+            );
+        }
+        Ok(Command::Stop) => {
+            info!("{client_addr}: Requested streaming termination.");
+        }
+        Err(e) => {
+            error!("{client_addr}: Failed to process command. {e}");
+        }
+    }
+
+    let resp = build_command_response(&res);
+    stream.write_all(resp.as_bytes())?;
 
     Ok(())
 }
