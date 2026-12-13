@@ -2,24 +2,32 @@ use anyhow::Context;
 use clap::Parser;
 use log::{error, info, warn};
 use quotes_streaming::protocol::{
-    CLIENT_DEFAULT_IP, Command, SERVER_LOCAL_ADDR_STR, build_command_request,
-    parse_command_response,
+    CLIENT_DEFAULT_IP, Command, PING_INT, SERVER_LOCAL_ADDR_STR, build_command_request,
+    build_ping_request, parse_command_response, parse_quote_message,
 };
+use quotes_streaming::quote::STOCK_QUOTE_WIRED_STR_MAX_LEN;
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
 use std::fs::File;
-use std::io::ErrorKind::UnexpectedEof;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const QUOTES_POLLING_INT: Duration = Duration::from_millis(100);
+const PING_POLLING_INT: Duration = Duration::from_millis(100);
+
+const FAILED_CONSEC_PINGS_MAX_NUM: usize = 3;
 
 const DEFAULT_TICKERS_NUM: usize = 3;
 
 #[derive(Debug, Parser)]
 struct ClientArgs {
     #[arg(short, long, value_name = "ip:port", default_value = SERVER_LOCAL_ADDR_STR)]
-    server_addr: SocketAddr,
+    srv_addr: SocketAddr,
 
     #[arg(short, long, value_name = "port", default_value = "0")]
     udp_port: u16,
@@ -56,33 +64,116 @@ fn main() -> anyhow::Result<()> {
 
     let is_running = reg_sigint_handler()?;
 
-    let quotes_socket = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))?;
-    let udp_addr = quotes_socket.local_addr()?;
+    let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))?;
+    quotes_sock.set_nonblocking(true)?;
+    let udp_addr = quotes_sock.local_addr()?;
     info!("Started listening quotes on {udp_addr}.");
 
-    let mut cmd_stream = TcpStream::connect(args.server_addr)
-        .with_context(|| format!("Failed to connect to server {}.", args.server_addr))?;
-    let mut cmd_reader = BufReader::new(cmd_stream.try_clone()?);
-    info!("{}: Connection established.", args.server_addr);
+    let mut cmd_stream = TcpStream::connect(args.srv_addr).with_context(|| {
+        format!(
+            "Failed to establish connection with server {}.",
+            args.srv_addr
+        )
+    })?;
+    let mut resp_reader = BufReader::new(cmd_stream.try_clone()?);
+    info!("{}: Connection established.", args.srv_addr);
 
     let cmd = Command::Stream {
         udp_addr: SocketAddr::new(cmd_stream.local_addr()?.ip(), udp_addr.port()),
         tickers,
     };
     cmd_stream.write_all(build_command_request(&cmd).as_bytes())?;
-    info!("Requested streaming tickers: {}.", args.server_addr);
+    cmd_stream.flush()?;
+    info!("Requested streaming tickers: {}.", args.srv_addr);
 
-    let mut resp = String::new();
-    match cmd_reader.read_line(&mut resp) {
+    let mut resp_buf = String::new();
+    match resp_reader.read_line(&mut resp_buf) {
         Ok(0) => {
-            return Err(std::io::Error::new(UnexpectedEof, "Server closed connection.").into());
+            is_running.store(false, Ordering::SeqCst);
+            error!("Server closed connection.");
         }
-        Ok(_) => match parse_command_response(&resp) {
+        Ok(_) => match parse_command_response(&resp_buf) {
             Ok(msg) => info!("Server response: {msg}."),
-            Err(msg) => error!("Server response: {msg}"),
+            Err(msg) => {
+                is_running.store(false, Ordering::SeqCst);
+                error!("Server response: {msg}");
+            }
         },
         Err(e) => return Err(e.into()),
     }
 
+    let mut ping_thr: Option<JoinHandle<()>> = None;
+
+    let mut quote_buf = [0u8; STOCK_QUOTE_WIRED_STR_MAX_LEN + 1];
+    while is_running.load(Ordering::SeqCst) {
+        match quotes_sock.recv_from(&mut quote_buf) {
+            Ok((size, ping_addr)) => match std::str::from_utf8(&quote_buf[..size]) {
+                Ok(msg) => {
+                    if ping_thr.is_none() {
+                        match start_pinging(ping_addr, Arc::clone(&is_running)) {
+                            Ok(thr) => ping_thr = Some(thr),
+                            Err(e) => {
+                                is_running.store(false, Ordering::SeqCst);
+                                error!("Failed to start pinging: {e}.");
+                                break;
+                            }
+                        }
+                    }
+                    match parse_quote_message(msg) {
+                        Ok(quote) => {
+                            info!("Received quote. {quote}.")
+                        }
+                        Err(e) => error!("Failed to parse quote: {e}"),
+                    }
+                }
+                Err(e) => error!("Failed to construct quote string: {e}"),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !is_running.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(QUOTES_POLLING_INT);
+            }
+            Err(e) => error!("Failed to receive quote: {e}"),
+        }
+    }
+
+    if let Some(thr) = ping_thr {
+        thr.join().unwrap();
+    }
+
+    info!("Shutdown.");
     Ok(())
+}
+
+fn start_pinging(
+    ping_addr: SocketAddr,
+    is_running: Arc<AtomicBool>,
+) -> anyhow::Result<JoinHandle<()>> {
+    info!("Start pinging {ping_addr}.");
+    let socket = UdpSocket::bind(ping_addr)?;
+    let req = build_ping_request();
+    Ok(std::thread::spawn(move || {
+        let timer = Instant::now();
+        let mut last_ping_ms = timer.elapsed();
+        let mut consec_failed_pings = 0;
+        while is_running.load(Ordering::SeqCst) {
+            let from_start_ms = timer.elapsed();
+            if from_start_ms - last_ping_ms >= PING_INT {
+                match socket.send(req.as_bytes()) {
+                    Ok(_) => consec_failed_pings = 0,
+                    Err(e) => {
+                        consec_failed_pings += 1;
+                        if consec_failed_pings == FAILED_CONSEC_PINGS_MAX_NUM {
+                            is_running.store(false, Ordering::SeqCst);
+                            error!("Failed {consec_failed_pings} consecutive pings: {e}");
+                            break;
+                        }
+                    }
+                }
+                last_ping_ms = from_start_ms;
+            }
+            std::thread::sleep(PING_POLLING_INT);
+        }
+    }))
 }

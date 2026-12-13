@@ -3,6 +3,7 @@ use crate::tickers::TickerCatalog;
 use const_format::formatcp;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::time::Duration;
 use thiserror::Error;
 
 pub const SERVER_DEFAULT_PORT: u16 = 333;
@@ -11,8 +12,8 @@ pub const SERVER_LOCAL_ADDR_STR: &str = formatcp!("127.0.0.1:{SERVER_DEFAULT_POR
 
 pub const CLIENT_DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-pub const PING_INTERVAL_SEC: u8 = 2;
-pub const PING_TIMEOUT_SEC: u8 = 5;
+pub const PING_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PING_INT: Duration = Duration::from_secs(2);
 
 const STREAM_CMD: &str = "STREAM";
 const STOP_CMD: &str = "STOP";
