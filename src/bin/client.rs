@@ -50,7 +50,9 @@ fn main() -> anyhow::Result<()> {
     simple_logger::init()?;
 
     let tickers = if args.tickers.is_empty() {
-        let reader = BufReader::new(File::open(args.tickers_file)?);
+        let tickers_file = File::open(args.tickers_file)
+            .with_context(|| "Failed to read tickers list file.".to_owned())?;
+        let reader = BufReader::new(tickers_file);
         let tickers = Arc::new(TickerCatalog::load(reader)?);
         let tickers = tickers.get_many(DEFAULT_TICKERS_NUM)?;
         warn!(
@@ -66,7 +68,7 @@ fn main() -> anyhow::Result<()> {
     reg_sigint_handler(Arc::clone(&is_running))?;
 
     let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))
-        .with_context(|| format!("Failed to start listening quotes."))?;
+        .with_context(|| "Failed to start listening quotes.".to_owned())?;
     quotes_sock.set_nonblocking(true)?;
     let udp_addr = quotes_sock.local_addr()?;
     info!("Started listening quotes on {udp_addr}.");
@@ -80,7 +82,7 @@ fn main() -> anyhow::Result<()> {
     let mut resp_reader = BufReader::new(cmd_stream.try_clone()?);
     info!("Connection established with server {}.", args.srv_addr);
 
-    info!("Request streaming tickers: {}.", args.srv_addr);
+    info!("Requesting quotes streaming.");
     let cmd = Command::Stream {
         udp_addr: SocketAddr::new(cmd_stream.local_addr()?.ip(), udp_addr.port()),
         tickers,
@@ -98,7 +100,7 @@ fn main() -> anyhow::Result<()> {
             Ok(msg) => info!("Server response: {msg}."),
             Err(msg) => {
                 is_running.store(false, Ordering::SeqCst);
-                error!("Server response: {msg}");
+                return Err(anyhow::Error::msg(format!("Server response: {msg}")));
             }
         },
         Err(e) => return Err(e.into()),
@@ -141,7 +143,7 @@ fn main() -> anyhow::Result<()> {
         thr.join().unwrap();
     }
 
-    info!("Request streaming termination.");
+    info!("Requesting streaming termination.");
     cmd_stream.write_all(build_command_request(&Command::Stop).as_bytes())?;
     cmd_stream.flush()?;
 
@@ -153,7 +155,7 @@ fn start_pinging(
     ping_addr: SocketAddr,
     is_running: Arc<AtomicBool>,
 ) -> anyhow::Result<JoinHandle<()>> {
-    info!("Start pinging {ping_addr}.");
+    info!("Starting pinging {ping_addr}.");
     let ping_sock = UdpSocket::bind(ping_addr)?;
     let req = build_ping_request();
     Ok(std::thread::spawn(move || {

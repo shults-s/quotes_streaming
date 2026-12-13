@@ -100,7 +100,7 @@ impl StockQuote {
             return Err(StockQuoteError::InvalidNumberOfFields(fields.len()));
         }
 
-        let ticker = fields[0].trim().to_string();
+        let ticker = fields[0].trim().to_owned();
 
         let price = fields[1]
             .parse::<f64>()
