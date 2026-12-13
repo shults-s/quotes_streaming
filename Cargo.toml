@@ -16,6 +16,7 @@ path = "src/bin/client.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 const-addrs = "0.2.0"
 const_format = "0.2.37"
