@@ -1,9 +1,10 @@
 use anyhow::Context;
 use clap::Parser;
+use itertools::Itertools;
 use log::{error, info, warn};
 use quotes_streaming::protocol::{
-    CLIENT_DEFAULT_IP, Command, PING_INT, SERVER_LOCAL_ADDR_STR, build_command_request,
-    build_ping_request, parse_command_response, parse_quote_message,
+    AUTO_ASSIGNED_PORT_STR, CLIENT_DEFAULT_IP, Command, PING_INT, SERVER_LOCAL_ADDR_STR,
+    build_command_request, build_ping_request, parse_command_response, parse_quote_message,
 };
 use quotes_streaming::quote::STOCK_QUOTE_WIRED_STR_MAX_LEN;
 use quotes_streaming::tickers::TickerCatalog;
@@ -28,7 +29,7 @@ struct ClientArgs {
     #[arg(short, long, value_name = "ip:port", default_value = SERVER_LOCAL_ADDR_STR)]
     srv_addr: SocketAddr,
 
-    #[arg(short, long, value_name = "port", default_value = "0")]
+    #[arg(short, long, value_name = "port", default_value = AUTO_ASSIGNED_PORT_STR)]
     udp_port: u16,
 
     #[arg(short = 't', long, value_name = "list", default_value = "")]
@@ -54,7 +55,7 @@ fn main() -> anyhow::Result<()> {
         let tickers = tickers.get_many(DEFAULT_TICKERS_NUM)?;
         warn!(
             "No tickers provided, randomly selected: {}.",
-            tickers.join(", ")
+            tickers.iter().join(", ")
         );
         tickers
     } else {
@@ -64,7 +65,8 @@ fn main() -> anyhow::Result<()> {
     let is_running = Arc::new(AtomicBool::new(true));
     reg_sigint_handler(Arc::clone(&is_running))?;
 
-    let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))?;
+    let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))
+        .with_context(|| format!("Failed to start listening quotes."))?;
     quotes_sock.set_nonblocking(true)?;
     let udp_addr = quotes_sock.local_addr()?;
     info!("Started listening quotes on {udp_addr}.");
@@ -76,15 +78,15 @@ fn main() -> anyhow::Result<()> {
         )
     })?;
     let mut resp_reader = BufReader::new(cmd_stream.try_clone()?);
-    info!("{}: Connection established.", args.srv_addr);
+    info!("Connection established with server {}.", args.srv_addr);
 
+    info!("Request streaming tickers: {}.", args.srv_addr);
     let cmd = Command::Stream {
         udp_addr: SocketAddr::new(cmd_stream.local_addr()?.ip(), udp_addr.port()),
         tickers,
     };
     cmd_stream.write_all(build_command_request(&cmd).as_bytes())?;
     cmd_stream.flush()?;
-    info!("Requested streaming tickers: {}.", args.srv_addr);
 
     let mut resp_buf = String::new();
     match resp_reader.read_line(&mut resp_buf) {
@@ -121,7 +123,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     match parse_quote_message(msg) {
                         Ok(quote) => {
-                            info!("Received quote. {quote}.")
+                            info!("Received quote. {quote}")
                         }
                         Err(e) => error!("Failed to parse quote: {e}"),
                     }
@@ -129,9 +131,6 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => error!("Failed to construct quote string: {e}"),
             },
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !is_running.load(Ordering::SeqCst) {
-                    break;
-                }
                 std::thread::sleep(QUOTES_POLLING_INT);
             }
             Err(e) => error!("Failed to receive quote: {e}"),
@@ -142,6 +141,10 @@ fn main() -> anyhow::Result<()> {
         thr.join().unwrap();
     }
 
+    info!("Request streaming termination.");
+    cmd_stream.write_all(build_command_request(&Command::Stop).as_bytes())?;
+    cmd_stream.flush()?;
+
     info!("Shutdown.");
     Ok(())
 }
@@ -151,22 +154,22 @@ fn start_pinging(
     is_running: Arc<AtomicBool>,
 ) -> anyhow::Result<JoinHandle<()>> {
     info!("Start pinging {ping_addr}.");
-    let socket = UdpSocket::bind(ping_addr)?;
+    let ping_sock = UdpSocket::bind(ping_addr)?;
     let req = build_ping_request();
     Ok(std::thread::spawn(move || {
         let timer = Instant::now();
         let mut last_ping = timer.elapsed();
-        let mut consec_failed_pings = 0;
+        let mut consec_failed_pings_num = 0;
         while is_running.load(Ordering::SeqCst) {
             let from_start = timer.elapsed();
             if from_start - last_ping >= PING_INT {
-                match socket.send(req.as_bytes()) {
-                    Ok(_) => consec_failed_pings = 0,
+                match ping_sock.send(req.as_bytes()) {
+                    Ok(_) => consec_failed_pings_num = 0,
                     Err(e) => {
-                        consec_failed_pings += 1;
-                        if consec_failed_pings == FAILED_CONSEC_PINGS_MAX_NUM {
+                        consec_failed_pings_num += 1;
+                        if consec_failed_pings_num == FAILED_CONSEC_PINGS_MAX_NUM {
                             is_running.store(false, Ordering::SeqCst);
-                            error!("Failed {consec_failed_pings} consecutive pings: {e}");
+                            error!("Failed {consec_failed_pings_num} consecutive pings: {e}");
                             break;
                         }
                     }
