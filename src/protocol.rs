@@ -58,22 +58,6 @@ pub enum Command {
     Stop,
 }
 
-pub fn build_quote_message(quote: &StockQuote) -> String {
-    format!("{}\n", quote.to_wire_line())
-}
-
-pub fn parse_quote_message(msg: &str) -> Result<StockQuote, StockQuoteError> {
-    StockQuote::from_wire_line(msg)
-}
-
-pub fn build_ping_request() -> String {
-    format!("{PING_MSG}\n")
-}
-
-pub fn check_ping_request(req: &str) -> bool {
-    req == PING_MSG
-}
-
 pub fn build_command_request(cmd: &Command) -> String {
     match cmd {
         Command::Stream { udp_addr, tickers } => {
@@ -119,7 +103,7 @@ pub fn parse_command_request(
     }
 }
 
-pub fn build_command_response(res: &Result<Command, CommandParsingError>) -> String {
+pub fn build_command_response(res: &Result<(), String>) -> String {
     match res {
         Ok(_) => format!("{OK_MSG}\n"),
         Err(e) => format!("{ERR_MSG_PREFIX} {e}\n"),
@@ -135,4 +119,20 @@ pub fn parse_command_response(resp: &str) -> Result<String, String> {
     } else {
         Err(format!("Unknown response '{resp}'."))
     }
+}
+
+pub fn build_ping_request() -> String {
+    format!("{PING_MSG}\n")
+}
+
+pub fn check_ping_request(req: &str) -> bool {
+    req == PING_MSG
+}
+
+pub fn build_quote_message(quote: &StockQuote) -> String {
+    format!("{}\n", quote.to_wire_line())
+}
+
+pub fn parse_quote_message(msg: &str) -> Result<StockQuote, StockQuoteError> {
+    StockQuote::from_wire_line(msg)
 }
