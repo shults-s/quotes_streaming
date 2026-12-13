@@ -1,6 +1,8 @@
 use crate::quote::{StockQuote, StockQuoteError};
 use crate::tickers::TickerCatalog;
 use const_format::formatcp;
+use itertools::Itertools;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,6 +13,9 @@ pub const SERVER_DEFAULT_ADDR_STR: &str = formatcp!("0.0.0.0:{SERVER_DEFAULT_POR
 pub const SERVER_LOCAL_ADDR_STR: &str = formatcp!("127.0.0.1:{SERVER_DEFAULT_PORT}");
 
 pub const CLIENT_DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+pub const AUTO_ASSIGNED_PORT: u16 = 0;
+pub const AUTO_ASSIGNED_PORT_STR: &str = formatcp!("{}", AUTO_ASSIGNED_PORT);
 
 pub const PING_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PING_INT: Duration = Duration::from_secs(2);
@@ -44,10 +49,11 @@ fn err_join_tickers(tickers: &[String]) -> String {
     tickers.join("', '")
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Command {
     Stream {
         udp_addr: SocketAddr,
-        tickers: Vec<String>,
+        tickers: HashSet<String>,
     },
     Stop,
 }
@@ -71,7 +77,7 @@ pub fn check_ping_request(req: &str) -> bool {
 pub fn build_command_request(cmd: &Command) -> String {
     match cmd {
         Command::Stream { udp_addr, tickers } => {
-            format!("{STREAM_CMD} {udp_addr} {}\n", tickers.join(","))
+            format!("{STREAM_CMD} {udp_addr} {}\n", tickers.iter().join(","))
         }
         Command::Stop => format!("{STOP_CMD}\n"),
     }
@@ -95,7 +101,7 @@ pub fn parse_command_request(
                 let tickers = tickers
                     .split(',')
                     .map(str::to_string)
-                    .collect::<Vec<String>>();
+                    .collect::<HashSet<String>>();
                 (!tickers.is_empty()).then_some(tickers)
             }) else {
                 return Err(CommandParsingError::EmptyTickers);

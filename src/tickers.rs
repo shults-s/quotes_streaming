@@ -1,6 +1,7 @@
 use indexmap::IndexSet;
 use rand::RngExt;
 use rand::seq::IteratorRandom;
+use std::collections::HashSet;
 use std::io::BufRead;
 use thiserror::Error;
 
@@ -54,9 +55,12 @@ impl TickerCatalog {
         self.tickers.contains(ticker)
     }
 
-    pub fn find_missing(&self, tickers: &[String]) -> Option<Vec<String>> {
+    pub fn find_missing<'a>(
+        &self,
+        tickers: impl IntoIterator<Item = &'a String>,
+    ) -> Option<Vec<String>> {
         let missing = tickers
-            .iter()
+            .into_iter()
             .filter_map(|t| (!self.tickers.contains(t)).then_some(t.clone()))
             .collect::<Vec<_>>();
         (!missing.is_empty()).then_some(missing)
@@ -67,7 +71,7 @@ impl TickerCatalog {
         self.tickers.get_index(idx).unwrap().clone()
     }
 
-    pub fn get_many(&self, count: usize) -> Result<Vec<String>, TickerCatalogError> {
+    pub fn get_many(&self, count: usize) -> Result<HashSet<String>, TickerCatalogError> {
         let len = self.tickers.len();
         if count > len {
             return Err(TickerCatalogError::TooMuchTickers(count, len));
