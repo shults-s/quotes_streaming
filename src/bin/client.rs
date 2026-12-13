@@ -2,10 +2,7 @@ use anyhow::Context;
 use clap::Parser;
 use itertools::Itertools;
 use log::{error, info, warn};
-use quotes_streaming::protocol::{
-    AUTO_ASSIGNED_PORT_STR, CLIENT_DEFAULT_IP, Command, PING_INT, SERVER_LOCAL_ADDR_STR,
-    build_command_request, build_ping_request, parse_command_response, parse_quote_message,
-};
+use quotes_streaming::protocol::*;
 use quotes_streaming::quote::STOCK_QUOTE_WIRED_STR_MAX_LEN;
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
@@ -50,9 +47,10 @@ fn main() -> anyhow::Result<()> {
     simple_logger::init()?;
 
     let tickers = if args.tickers.is_empty() {
-        let tickers_file = File::open(args.tickers_file)
-            .with_context(|| "Failed to read tickers list file.".to_owned())?;
-        let reader = BufReader::new(tickers_file);
+        let reader = BufReader::new(
+            File::open(args.tickers_file)
+                .with_context(|| "Failed to read tickers list file.".to_owned())?,
+        );
         let tickers = Arc::new(TickerCatalog::load(reader)?);
         let tickers = tickers.get_many(DEFAULT_TICKERS_NUM)?;
         warn!(
@@ -82,13 +80,13 @@ fn main() -> anyhow::Result<()> {
     let mut resp_reader = BufReader::new(cmd_stream.try_clone()?);
     info!("Connection established with server {}.", args.srv_addr);
 
-    info!("Requesting quotes streaming.");
     let cmd = Command::Stream {
         udp_addr: SocketAddr::new(cmd_stream.local_addr()?.ip(), udp_addr.port()),
         tickers,
     };
     cmd_stream.write_all(build_command_request(&cmd).as_bytes())?;
     cmd_stream.flush()?;
+    info!("Requested quotes streaming.");
 
     let mut resp_buf = String::new();
     match resp_reader.read_line(&mut resp_buf) {
@@ -97,7 +95,7 @@ fn main() -> anyhow::Result<()> {
             error!("Server closed connection.");
         }
         Ok(_) => match parse_command_response(&resp_buf) {
-            Ok(msg) => info!("Server response: {msg}."),
+            Ok(msg) => info!("Server response: {msg}"),
             Err(msg) => {
                 is_running.store(false, Ordering::SeqCst);
                 return Err(anyhow::Error::msg(format!("Server response: {msg}")));
@@ -106,7 +104,7 @@ fn main() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     }
 
-    let mut ping_thr: Option<JoinHandle<()>> = None;
+    let mut ping_thr: Option<JoinHandle<anyhow::Result<()>>> = None;
 
     let mut quote_buf = [0u8; STOCK_QUOTE_WIRED_STR_MAX_LEN + 1];
     while is_running.load(Ordering::SeqCst) {
@@ -139,13 +137,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    if let Some(thr) = ping_thr {
-        thr.join().unwrap();
+    if let Some(thr) = ping_thr
+        && let Err(e) = thr.join().unwrap()
+    {
+        return Err(e);
     }
 
-    info!("Requesting streaming termination.");
     cmd_stream.write_all(build_command_request(&Command::Stop).as_bytes())?;
     cmd_stream.flush()?;
+    info!("Requested streaming termination.");
 
     info!("Shutdown.");
     Ok(())
@@ -154,7 +154,7 @@ fn main() -> anyhow::Result<()> {
 fn start_pinging(
     ping_addr: SocketAddr,
     is_running: Arc<AtomicBool>,
-) -> anyhow::Result<JoinHandle<()>> {
+) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     info!("Starting pinging {ping_addr}.");
     let ping_sock = UdpSocket::bind(ping_addr)?;
     let req = build_ping_request();
@@ -171,8 +171,9 @@ fn start_pinging(
                         consec_failed_pings_num += 1;
                         if consec_failed_pings_num == FAILED_CONSEC_PINGS_MAX_NUM {
                             is_running.store(false, Ordering::SeqCst);
-                            error!("Failed {consec_failed_pings_num} consecutive pings: {e}");
-                            break;
+                            return Err(e).with_context(|| {
+                                format!("Failed {consec_failed_pings_num} consecutive pings.")
+                            });
                         }
                     }
                 }
@@ -180,5 +181,6 @@ fn start_pinging(
             }
             std::thread::sleep(PING_POLLING_INT);
         }
+        Ok(())
     }))
 }
