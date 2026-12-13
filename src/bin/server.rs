@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const INCOMING_POLLING_INT: Duration = Duration::from_millis(100);
@@ -43,15 +43,16 @@ fn main() -> anyhow::Result<()> {
         &args.tickers_file.display()
     );
 
-    let is_running = reg_sigint_handler()?;
+    let is_running = Arc::new(AtomicBool::new(true));
+    reg_sigint_handler(Arc::clone(&is_running))?;
 
     let listener = TcpListener::bind(args.addr)?;
     listener.set_nonblocking(true)?;
 
     info!("Started listening commands on {}.", args.addr);
 
-    for res in listener.incoming() {
-        match res {
+    for incoming in listener.incoming() {
+        match incoming {
             Ok(stream) => {
                 if let Err(e) = process_command(stream, Arc::clone(&tickers)) {
                     error!("Failed to process command: {e}")
@@ -101,6 +102,7 @@ fn process_command(mut stream: TcpStream, tickers: Arc<TickerCatalog>) -> anyhow
 
     let resp = build_command_response(&res);
     stream.write_all(resp.as_bytes())?;
+    stream.flush()?;
 
     Ok(())
 }

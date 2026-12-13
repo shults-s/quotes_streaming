@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 const QUOTES_POLLING_INT: Duration = Duration::from_millis(100);
 const PING_POLLING_INT: Duration = Duration::from_millis(100);
-
 const FAILED_CONSEC_PINGS_MAX_NUM: usize = 3;
 
 const DEFAULT_TICKERS_NUM: usize = 3;
@@ -62,7 +61,8 @@ fn main() -> anyhow::Result<()> {
         args.tickers.split(',').map(|t| t.to_owned()).collect()
     };
 
-    let is_running = reg_sigint_handler()?;
+    let is_running = Arc::new(AtomicBool::new(true));
+    reg_sigint_handler(Arc::clone(&is_running))?;
 
     let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.udp_port))?;
     quotes_sock.set_nonblocking(true)?;
@@ -155,11 +155,11 @@ fn start_pinging(
     let req = build_ping_request();
     Ok(std::thread::spawn(move || {
         let timer = Instant::now();
-        let mut last_ping_ms = timer.elapsed();
+        let mut last_ping = timer.elapsed();
         let mut consec_failed_pings = 0;
         while is_running.load(Ordering::SeqCst) {
-            let from_start_ms = timer.elapsed();
-            if from_start_ms - last_ping_ms >= PING_INT {
+            let from_start = timer.elapsed();
+            if from_start - last_ping >= PING_INT {
                 match socket.send(req.as_bytes()) {
                     Ok(_) => consec_failed_pings = 0,
                     Err(e) => {
@@ -171,7 +171,7 @@ fn start_pinging(
                         }
                     }
                 }
-                last_ping_ms = from_start_ms;
+                last_ping = from_start;
             }
             std::thread::sleep(PING_POLLING_INT);
         }
