@@ -43,6 +43,11 @@ struct StreamerDescr {
     health_checker_thr: JoinHandle<()>,
 }
 
+struct ClientDescr {
+    is_finished: Arc<AtomicBool>,
+    client_thr: JoinHandle<()>,
+}
+
 fn main() -> anyhow::Result<()> {
     let args = ServerArgs::parse();
 
@@ -66,18 +71,23 @@ fn main() -> anyhow::Result<()> {
     listener.set_nonblocking(true)?;
     info!("Started listening commands on {}.", args.addr);
 
+    let clients = Arc::new(Mutex::new(Vec::<ClientDescr>::new()));
+    let clients_finalizer_thr =
+        start_clients_finalizer(Arc::clone(&clients), Arc::clone(&is_running));
+
     let quotes_gen_started: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let quotes_subs = Arc::new(Mutex::new(Vec::<mpsc::Sender<StockQuote>>::new()));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                process_client(
+                let client = process_client(
                     stream,
                     Arc::clone(&tickers_cat),
                     Arc::clone(&quotes_gen_started),
                     Arc::clone(&quotes_subs),
                     Arc::clone(&is_running),
                 );
+                clients.lock().unwrap().push(client);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if !is_running.load(Ordering::SeqCst) {
@@ -91,9 +101,37 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    clients_finalizer_thr.join().unwrap();
+    while let Some(descr) = clients.lock().unwrap().pop() {
+        descr.client_thr.join().unwrap();
+    }
+
     info!("Shutdown.");
 
     Ok(())
+}
+
+fn start_clients_finalizer(
+    clients: Arc<Mutex<Vec<ClientDescr>>>,
+    is_running: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut finished_idxs = Vec::new();
+        while is_running.load(Ordering::SeqCst) {
+            std::thread::sleep(POLLING_INT);
+            finished_idxs.clear();
+            let mut clients = clients.lock().unwrap();
+            for (idx, descr) in clients.iter().enumerate() {
+                if descr.is_finished.load(Ordering::SeqCst) {
+                    finished_idxs.push(idx);
+                }
+            }
+            for idx in &finished_idxs {
+                let descr = clients.swap_remove(*idx);
+                _ = descr.client_thr.join();
+            }
+        }
+    })
 }
 
 fn process_client(
@@ -102,18 +140,23 @@ fn process_client(
     quotes_gen_started: Arc<AtomicBool>,
     quotes_subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     is_running: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        if let Err(e) = process_client_impl(
-            cmd_stream,
-            tickers_cat,
-            quotes_gen_started,
-            quotes_subs,
-            is_running,
-        ) {
-            error!("Failed to process client: {e}");
-        }
-    })
+) -> ClientDescr {
+    let is_finished = Arc::new(AtomicBool::new(false));
+    ClientDescr {
+        is_finished: Arc::clone(&is_finished),
+        client_thr: std::thread::spawn(move || {
+            if let Err(e) = process_client_impl(
+                cmd_stream,
+                tickers_cat,
+                quotes_gen_started,
+                quotes_subs,
+                is_running,
+            ) {
+                error!("Failed to process connection: {e}");
+            }
+            is_finished.store(true, Ordering::SeqCst);
+        }),
+    }
 }
 
 fn process_client_impl(
