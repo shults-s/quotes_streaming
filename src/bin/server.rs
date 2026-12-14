@@ -195,10 +195,13 @@ fn process_client_impl(
                 cmd_stream.flush()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if let Some(descr) = &quotes_streamer
-                    && descr.canc_token.load(Ordering::SeqCst)
-                {
-                    break;
+                if let Some(descr) = &quotes_streamer {
+                    if descr.canc_token.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !is_running.load(Ordering::SeqCst) {
+                        descr.canc_token.store(true, Ordering::SeqCst);
+                    }
                 }
                 std::thread::sleep(POLLING_INT);
             }
