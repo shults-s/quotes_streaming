@@ -14,12 +14,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const INCOMING_POLLING_INT: Duration = Duration::from_millis(100);
 const QUOTES_GEN_INT: Duration = Duration::from_millis(100);
+const POLLING_INT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
@@ -33,6 +34,12 @@ struct ServerArgs {
         default_value = "./assets/tickers.txt"
     )]
     tickers_file: PathBuf,
+}
+
+struct StreamerDescr {
+    canc_token: Arc<AtomicBool>,
+    streamer_thr: JoinHandle<()>,
+    health_checker_thr: JoinHandle<()>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -64,7 +71,7 @@ fn main() -> anyhow::Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                process_connection(
+                process_client(
                     stream,
                     Arc::clone(&tickers),
                     Arc::clone(&quotes_gen_started),
@@ -76,7 +83,7 @@ fn main() -> anyhow::Result<()> {
                 if !is_running.load(Ordering::SeqCst) {
                     break;
                 }
-                std::thread::sleep(INCOMING_POLLING_INT);
+                std::thread::sleep(POLLING_INT);
             }
             Err(e) => {
                 error!("Failed to establish connection: {e}")
@@ -89,7 +96,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn process_connection(
+fn process_client(
     stream: TcpStream,
     tickers: Arc<TickerCatalog>,
     quotes_gen_started: Arc<AtomicBool>,
@@ -98,14 +105,14 @@ fn process_connection(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         if let Err(e) =
-            process_connection_impl(stream, tickers, quotes_gen_started, quotes_subs, is_running)
+            process_client_impl(stream, tickers, quotes_gen_started, quotes_subs, is_running)
         {
-            error!("Failed to process connection: {e}");
+            error!("Failed to process client: {e}");
         }
     })
 }
 
-fn process_connection_impl(
+fn process_client_impl(
     mut stream: TcpStream,
     tickers_cat: Arc<TickerCatalog>,
     quotes_gen_started: Arc<AtomicBool>,
@@ -118,23 +125,26 @@ fn process_connection_impl(
 
     stream.set_nonblocking(false)?;
 
-    let mut streamer: Option<(mpsc::Sender<StockQuote>, JoinHandle<()>)> = None;
+    let mut streamer: Option<StreamerDescr> = None;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req = String::new();
     loop {
         match reader.read_line(&mut req) {
             Ok(0) => {
-                error!("{client_addr}: Connection reset.");
+                info!("{client_addr}: Connection closed.");
                 break;
             }
             Ok(_) => {
                 let cmd = parse_command_request(&req, &tickers_cat);
                 let res = match cmd {
-                    Ok(Command::Stream { udp_addr, tickers }) => {
+                    Ok(Command::Stream {
+                        quotes_addr,
+                        tickers,
+                    }) => {
                         info!(
-                            "{client_addr}: Requested streaming tickers '{}' to {}.",
-                            tickers.iter().join("', '"),
-                            udp_addr
+                            "{client_addr}: Requested streaming tickers {} to {}.",
+                            tickers.iter().join(", "),
+                            quotes_addr
                         );
                         if !quotes_gen_started.load(Ordering::SeqCst) {
                             start_quotes_generator(
@@ -146,9 +156,15 @@ fn process_connection_impl(
                         if streamer.is_some() {
                             Err("Streaming is already in progress.".into())
                         } else {
-                            match start_quotes_streamer(self_addr.ip(), udp_addr, tickers) {
-                                Ok((tx, thr)) => {
-                                    streamer = Some((tx, thr));
+                            match start_quotes_streamer(
+                                self_addr.ip(),
+                                client_addr,
+                                quotes_addr,
+                                tickers,
+                            ) {
+                                Ok((tx, descr)) => {
+                                    quotes_subs.lock().unwrap().push(tx);
+                                    streamer = Some(descr);
                                 }
                                 Err(e) => {
                                     return Err(e.into());
@@ -159,9 +175,10 @@ fn process_connection_impl(
                     }
                     Ok(Command::Stop) => {
                         info!("{client_addr}: Requested streaming termination.");
-                        if let Some((tx, thr)) = streamer.take() {
-                            drop(tx);
-                            thr.join().unwrap();
+                        if let Some(descr) = streamer.take() {
+                            descr.canc_token.store(true, Ordering::SeqCst);
+                            descr.health_checker_thr.join().unwrap();
+                            descr.streamer_thr.join().unwrap();
                             Ok(())
                         } else {
                             Err("Streaming was not yet requested.".to_owned())
@@ -183,8 +200,14 @@ fn process_connection_impl(
         }
     }
 
+    if let Some(descr) = streamer {
+        descr.canc_token.store(true, Ordering::SeqCst);
+        descr.streamer_thr.join().unwrap();
+        descr.health_checker_thr.join().unwrap();
+    }
+
     stream.shutdown(std::net::Shutdown::Both)?;
-    info!("{client_addr}: Connection closed.");
+    info!("{client_addr}: Connection shutdown.");
     Ok(())
 }
 
@@ -194,6 +217,7 @@ fn start_quotes_generator(
     is_running: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        info!("Started generating quotes.");
         let mut rng = rand::rng();
         let mut dead_sub_idxs = Vec::new();
         while is_running.load(Ordering::SeqCst) {
@@ -218,34 +242,78 @@ fn start_quotes_generator(
             }
             std::thread::sleep(QUOTES_GEN_INT);
         }
+        info!("Stopped generating quotes.");
     })
 }
 
 fn start_quotes_streamer(
     from_ip: IpAddr,
     client_addr: SocketAddr,
+    quotes_addr: SocketAddr,
     tickers: HashSet<String>,
-) -> anyhow::Result<(mpsc::Sender<StockQuote>, JoinHandle<()>)> {
-    let ping_sock = UdpSocket::bind(SocketAddr::new(from_ip, AUTO_ASSIGNED_PORT))?;
-    info!("Started streaming quotes to {client_addr}.");
-    let (tx, rx) = mpsc::channel();
+) -> anyhow::Result<(mpsc::Sender<StockQuote>, StreamerDescr)> {
+    let quotes_sock = UdpSocket::bind(SocketAddr::new(from_ip, AUTO_ASSIGN_PORT))?;
+    let health_check_sock = quotes_sock.try_clone()?;
+    health_check_sock.set_nonblocking(true)?;
+
+    info!("{client_addr}: Started streaming quotes to {quotes_addr}.");
+
+    let (tx, rx): (mpsc::Sender<StockQuote>, mpsc::Receiver<StockQuote>) = mpsc::channel();
+    let canc_token = Arc::new(AtomicBool::new(false));
+    let canc_token_1 = Arc::clone(&canc_token);
+    let canc_token_2 = Arc::clone(&canc_token);
+    let streamer_thr = std::thread::spawn(move || {
+        loop {
+            match rx.try_recv() {
+                Ok(quote) => {
+                    if !tickers.contains(&quote.ticker) {
+                        continue;
+                    }
+                    let quote = quote.to_wire_line();
+                    if let Err(e) = quotes_sock.send_to(quote.as_bytes(), quotes_addr) {
+                        error!("{client_addr}: Failed to send quote: {e}");
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if canc_token_1.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(QUOTES_GEN_INT);
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        info!("{client_addr}: Stopped streaming quotes to {quotes_addr}.");
+    });
+    let health_checker_thr = std::thread::spawn(move || {
+        let timer = Instant::now();
+        let mut last_ping = timer.elapsed();
+        let mut ping_buf = [0u8; PING_REQ.len()];
+        while !canc_token_2.load(Ordering::SeqCst) {
+            let from_start = timer.elapsed();
+            match health_check_sock.recv_from(&mut ping_buf) {
+                Ok((size, ping_addr)) => {
+                    if ping_addr == quotes_addr && ping_buf[..size].eq(PING_REQ) {
+                        last_ping = from_start;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if from_start - last_ping > PING_TIMEOUT {
+                        error!("{client_addr}: Health check timed out.");
+                        canc_token_2.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(POLLING_INT);
+                }
+                Err(e) => error!("{client_addr}: Failed to receive ping: {e}"),
+            }
+        }
+    });
     Ok((
         tx,
-        std::thread::spawn(move || {
-            loop {
-                match rx.recv() {
-                    Ok(quote) => {
-                        if !tickers.contains(&quote.ticker) {
-                            continue;
-                        }
-                        let quote = quote.to_wire_line();
-                        if let Err(e) = ping_sock.send_to(quote.as_bytes(), client_addr) {
-                            error!("{client_addr}: Failed to send quote: {e}");
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }),
+        StreamerDescr {
+            canc_token,
+            streamer_thr,
+            health_checker_thr,
+        },
     ))
 }

@@ -14,16 +14,16 @@ pub const SERVER_LOCAL_ADDR_STR: &str = formatcp!("127.0.0.1:{SERVER_DEFAULT_POR
 
 pub const CLIENT_DEFAULT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-pub const AUTO_ASSIGNED_PORT: u16 = 0;
-pub const AUTO_ASSIGNED_PORT_STR: &str = formatcp!("{}", AUTO_ASSIGNED_PORT);
+pub const AUTO_ASSIGN_PORT: u16 = 0;
+pub const AUTO_ASSIGNED_PORT_STR: &str = formatcp!("{}", AUTO_ASSIGN_PORT);
 
 pub const PING_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PING_INT: Duration = Duration::from_secs(2);
+pub const PING_REQ: &[u8] = b"PING\n";
 
 const STREAM_CMD: &str = "STREAM";
 const STOP_CMD: &str = "STOP";
 
-const PING_MSG: &str = "PING";
 const OK_MSG: &str = "OK";
 const ERR_MSG_PREFIX: &str = "ERR:";
 
@@ -35,7 +35,7 @@ pub enum CommandParsingError {
     #[error("Empty command.")]
     EmptyCommand,
 
-    #[error("Invalid UDP address.")]
+    #[error("Invalid quotes address.")]
     InvalidAddr,
 
     #[error("Empty tickers list.")]
@@ -52,7 +52,7 @@ fn err_join_tickers(tickers: &[String]) -> String {
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Stream {
-        udp_addr: SocketAddr,
+        quotes_addr: SocketAddr,
         tickers: HashSet<String>,
     },
     Stop,
@@ -60,8 +60,11 @@ pub enum Command {
 
 pub fn build_command_request(cmd: &Command) -> String {
     match cmd {
-        Command::Stream { udp_addr, tickers } => {
-            format!("{STREAM_CMD} {udp_addr} {}\n", tickers.iter().join(","))
+        Command::Stream {
+            quotes_addr,
+            tickers,
+        } => {
+            format!("{STREAM_CMD} {quotes_addr} {}\n", tickers.iter().join(","))
         }
         Command::Stop => format!("{STOP_CMD}\n"),
     }
@@ -74,7 +77,7 @@ pub fn parse_command_request(
     let mut parts = req.split_whitespace();
     match parts.next() {
         Some(STREAM_CMD) => {
-            let Some(udp_addr) = parts
+            let Some(quotes_addr) = parts
                 .next()
                 .and_then(|addr| SocketAddr::from_str(addr).ok())
             else {
@@ -95,7 +98,10 @@ pub fn parse_command_request(
                 return Err(CommandParsingError::UnknownTickers(missing));
             }
 
-            Ok(Command::Stream { udp_addr, tickers })
+            Ok(Command::Stream {
+                quotes_addr,
+                tickers,
+            })
         }
         Some(STOP_CMD) => Ok(Command::Stop),
         Some(cmd) => Err(CommandParsingError::InvalidCommand(cmd.into())),
@@ -119,14 +125,6 @@ pub fn parse_command_response(resp: &str) -> Result<String, String> {
     } else {
         Err(format!("Unknown response '{resp}'."))
     }
-}
-
-pub fn build_ping_request() -> String {
-    format!("{PING_MSG}\n")
-}
-
-pub fn check_ping_request(req: &str) -> bool {
-    req == PING_MSG
 }
 
 pub fn build_quote_message(quote: &StockQuote) -> String {
