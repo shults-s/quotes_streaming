@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const QUOTES_GEN_INT: Duration = Duration::from_millis(100);
+const QUOTES_GEN_INT: Duration = Duration::from_millis(33);
 const POLLING_INT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Parser)]
