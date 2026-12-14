@@ -46,12 +46,11 @@ fn main() -> anyhow::Result<()> {
     simple_logger::init()?;
 
     let tickers = if args.tickers.is_empty() {
-        let reader = BufReader::new(
+        let tickers_cat = TickerCatalog::load(BufReader::new(
             File::open(args.tickers_file)
                 .with_context(|| "Failed to read tickers list file.".to_owned())?,
-        );
-        let tickers = Arc::new(TickerCatalog::load(reader)?);
-        let tickers = tickers.get_many(DEFAULT_TICKERS_NUM)?;
+        ))?;
+        let tickers = tickers_cat.get_many(DEFAULT_TICKERS_NUM)?;
         warn!(
             "No tickers provided, randomly selected: {}.",
             tickers.iter().join(", ")
@@ -90,8 +89,7 @@ fn main() -> anyhow::Result<()> {
     let mut resp_buf = String::new();
     match resp_reader.read_line(&mut resp_buf) {
         Ok(0) => {
-            is_running.store(false, Ordering::SeqCst);
-            info!("Server closed connection.");
+            return Err(anyhow::Error::msg("Server closed connection."));
         }
         Ok(_) => match parse_command_response(&resp_buf) {
             Ok(msg) => info!("Server response: {msg}"),
@@ -168,9 +166,8 @@ fn start_health_checker(
         loop {
             match resp_reader.read(&mut [0u8; 1]) {
                 Ok(0) => {
-                    info!("Server closed connection.");
                     is_running.store(false, Ordering::SeqCst);
-                    break;
+                    return Err(anyhow::Error::msg("Server closed connection."));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if !is_running.load(Ordering::SeqCst) {
