@@ -34,7 +34,7 @@ impl TickerCat {
             .filter_map(|line_res| match line_res {
                 Ok(ticker) => {
                     let ticker = ticker.trim();
-                    if validate_ticker(&ticker).is_err() {
+                    if validate_ticker(ticker).is_err() {
                         None
                     } else {
                         Some(Ok(ticker.into()))
@@ -45,6 +45,7 @@ impl TickerCat {
             .collect()
     }
 
+    #[expect(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.tickers.len()
     }

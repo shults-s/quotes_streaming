@@ -65,7 +65,7 @@ pub fn validate_ticker(ticker: &str) -> Result<(), StockQuoteError> {
         )));
     }
 
-    if !regex!(r"^[A-Z0-9\.\-/]+$").is_match(&ticker) {
+    if !regex!(r"^[A-Z0-9\.\-/]+$").is_match(ticker) {
         return Err(StockQuoteError::InvalidFieldValue(format!(
             "Ticker '{}' contains characters out of permitted A-Z, 0-9, ., -, /.",
             ticker

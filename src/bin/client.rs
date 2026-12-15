@@ -154,7 +154,7 @@ fn proc_resp(resp_event: AutoResetEvent<Result<String, String>>) -> anyhow::Resu
             info!("Server response: {msg}");
             Ok(())
         }
-        Err(msg) => return Err(anyhow::Error::msg(msg)),
+        Err(msg) => Err(anyhow::Error::msg(msg)),
     }
 }
 

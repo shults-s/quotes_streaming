@@ -62,7 +62,7 @@ fn main() -> anyhow::Result<()> {
     info!(
         "Loaded {} tickers from '{}'.",
         tickers_cat.len(),
-        &args.tickers_file.display()
+        args.tickers_file.display()
     );
 
     let app_canc_token = CancToken::new();
@@ -222,8 +222,9 @@ fn proc_client_impl(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn proc_command(
-    self_ip: IpAddr,
+    srv_ip: IpAddr,
     client_addr: SocketAddr,
     req: &str,
     tickers_cat: &Arc<TickerCat>,
@@ -232,7 +233,7 @@ fn proc_command(
     quotes_streamer: &mut Option<StreamerDescr>,
     app_canc_token: &CancToken,
 ) -> anyhow::Result<String> {
-    let cmd = parse_command_request(&req, &tickers_cat);
+    let cmd = parse_command_request(req, tickers_cat);
     let res = match cmd {
         Ok(Command::Stream {
             quotes_addr,
@@ -253,23 +254,21 @@ fn proc_command(
             // Please let me know if I'm mistaken or if this is considered bad practice.
             if !quotes_gen_started.load(Ordering::SeqCst) {
                 run_quotes_generator(
-                    Arc::clone(&quotes_subs),
-                    Arc::clone(&tickers_cat),
-                    CancToken::clone(&app_canc_token),
+                    Arc::clone(quotes_subs),
+                    Arc::clone(tickers_cat),
+                    CancToken::clone(app_canc_token),
                 );
                 quotes_gen_started.store(true, Ordering::SeqCst);
             }
             if quotes_streamer.is_some() {
                 Err("Streaming is already in progress.".into())
             } else {
-                match start_quotes_streamer(self_ip, client_addr, quotes_addr, tickers) {
+                match start_quotes_streamer(srv_ip, client_addr, quotes_addr, tickers) {
                     Ok((tx, descr)) => {
                         quotes_subs.lock().unwrap().push(tx);
                         *quotes_streamer = Some(descr);
                     }
-                    Err(e) => {
-                        return Err(e.into());
-                    }
+                    Err(e) => return Err(e),
                 }
                 Ok(())
             }

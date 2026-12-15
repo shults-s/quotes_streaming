@@ -27,6 +27,12 @@ impl CancToken {
     }
 }
 
+impl Default for CancToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Clone> AutoResetEvent<T> {
     pub fn new(val: T) -> Self {
         Self {
