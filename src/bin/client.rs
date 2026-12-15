@@ -5,7 +5,7 @@ use log::{error, info, warn};
 use quotes_streaming::protocol::*;
 use quotes_streaming::quote::STOCK_QUOTE_WIRED_STR_MAX_LEN;
 use quotes_streaming::sync::{AutoResetEvent, CancToken};
-use quotes_streaming::tickers::TickerCatalog;
+use quotes_streaming::tickers::TickerCat;
 use quotes_streaming::utils::reg_sigint_handler;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -45,14 +45,14 @@ fn main() -> anyhow::Result<()> {
     simple_logger::init()?;
 
     let tickers = if args.tickers.is_empty() {
-        let tickers_cat = TickerCatalog::load(BufReader::new(
+        let tickers_cat = TickerCat::load(BufReader::new(
             File::open(args.tickers_file)
                 .with_context(|| "Failed to read tickers list file.".to_owned())?,
         ))?;
-        let tickers = tickers_cat.get_many(DEFAULT_TICKERS_NUM)?;
+        let tickers = tickers_cat.get_many(DEFAULT_TICKERS_NUM);
         warn!(
             "No tickers provided, randomly selected: {}.",
-            tickers.iter().join(", ")
+            tickers.iter().sorted().join(", ")
         );
         tickers
     } else {

@@ -1,5 +1,5 @@
 use crate::quote::{StockQuote, StockQuoteError};
-use crate::tickers::TickerCatalog;
+use crate::tickers::TickerCat;
 use const_format::formatcp;
 use itertools::Itertools;
 use std::collections::HashSet;
@@ -42,11 +42,11 @@ pub enum CommandParsingError {
     EmptyTickers,
 
     #[error("Unknown tickers: '{}'.", err_join_tickers(.0))]
-    UnknownTickers(Vec<String>),
+    UnknownTickers(HashSet<String>),
 }
 
-fn err_join_tickers(tickers: &[String]) -> String {
-    tickers.join("', '")
+fn err_join_tickers(tickers: &HashSet<String>) -> String {
+    tickers.iter().sorted().join("', '")
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,16 +64,16 @@ pub fn build_command_request(cmd: &Command) -> String {
             quotes_addr,
             tickers,
         } => {
-            format!("{STREAM_CMD} {quotes_addr} {}\n", tickers.iter().join(","))
+            format!(
+                "{STREAM_CMD} {quotes_addr} {}\n",
+                tickers.iter().sorted().join(",")
+            )
         }
         Command::Stop => format!("{STOP_CMD}\n"),
     }
 }
 
-pub fn parse_command_request(
-    req: &str,
-    cat: &TickerCatalog,
-) -> Result<Command, CommandParsingError> {
+pub fn parse_command_request(req: &str, cat: &TickerCat) -> Result<Command, CommandParsingError> {
     let mut parts = req.split_whitespace();
     match parts.next() {
         Some(STREAM_CMD) => {

@@ -6,7 +6,7 @@ use log::{error, info};
 use quotes_streaming::protocol::*;
 use quotes_streaming::quote::{StockQuote, StockQuoteError};
 use quotes_streaming::sync::{AutoResetEvent, CancToken};
-use quotes_streaming::tickers::TickerCatalog;
+use quotes_streaming::tickers::TickerCat;
 use quotes_streaming::utils::reg_sigint_handler;
 use rand::RngExt;
 use rand::rngs::ThreadRng;
@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
 
     simple_logger::init()?;
 
-    let tickers_cat = Arc::new(TickerCatalog::load(BufReader::new(
+    let tickers_cat = Arc::new(TickerCat::load(BufReader::new(
         File::open(&args.tickers_file)
             .with_context(|| "Failed to read tickers list file.".to_owned())?,
     ))?);
@@ -137,7 +137,7 @@ fn run_clients_finalizer(
 
 fn proc_client(
     cmd_stream: TcpStream,
-    tickers_cat: Arc<TickerCatalog>,
+    tickers_cat: Arc<TickerCat>,
     quotes_gen_started: Arc<AtomicBool>,
     quotes_subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     app_canc_token: CancToken,
@@ -162,7 +162,7 @@ fn proc_client(
 
 fn proc_client_impl(
     mut cmd_stream: TcpStream,
-    tickers_cat: Arc<TickerCatalog>,
+    tickers_cat: Arc<TickerCat>,
     quotes_gen_started: Arc<AtomicBool>,
     quotes_subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     app_canc_token: CancToken,
@@ -226,7 +226,7 @@ fn proc_command(
     self_ip: IpAddr,
     client_addr: SocketAddr,
     req: &str,
-    tickers_cat: &Arc<TickerCatalog>,
+    tickers_cat: &Arc<TickerCat>,
     quotes_gen_started: &Arc<AtomicBool>,
     quotes_subs: &Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     quotes_streamer: &mut Option<StreamerDescr>,
@@ -240,7 +240,7 @@ fn proc_command(
         }) => {
             info!(
                 "{client_addr}: Requested streaming tickers {} to {}.",
-                tickers.iter().join(", "),
+                tickers.iter().sorted().join(", "),
                 quotes_addr
             );
             // FOR_REVIEWER:
@@ -296,7 +296,7 @@ fn proc_command(
 
 fn run_quotes_generator(
     subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
-    tickers_cat: Arc<TickerCatalog>,
+    tickers_cat: Arc<TickerCat>,
     app_canc_token: CancToken,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
