@@ -4,14 +4,13 @@ use itertools::Itertools;
 use log::{error, info, warn};
 use quotes_streaming::protocol::*;
 use quotes_streaming::quote::STOCK_QUOTE_WIRED_STR_MAX_LEN;
+use quotes_streaming::sync::{AutoResetEvent, CancToken};
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -60,8 +59,8 @@ fn main() -> anyhow::Result<()> {
         args.tickers.split(',').map(|t| t.to_owned()).collect()
     };
 
-    let is_running = Arc::new(AtomicBool::new(true));
-    reg_sigint_handler(Arc::clone(&is_running))?;
+    let app_canc_token = CancToken::new();
+    reg_sigint_handler(CancToken::clone(&app_canc_token))?;
 
     let quotes_sock = UdpSocket::bind(SocketAddr::new(CLIENT_DEFAULT_IP, args.quotes_port))
         .with_context(|| "Failed to start listening quotes.".to_owned())?;
@@ -75,7 +74,8 @@ fn main() -> anyhow::Result<()> {
             args.srv_addr
         )
     })?;
-    let mut resp_reader = BufReader::new(cmd_stream.try_clone()?);
+    cmd_stream.set_nonblocking(true)?;
+    let resp_reader = BufReader::new(cmd_stream.try_clone()?);
     let self_ip = cmd_stream.local_addr()?.ip();
     info!("Connection established with server {}.", args.srv_addr);
 
@@ -86,39 +86,26 @@ fn main() -> anyhow::Result<()> {
     send_command(&mut cmd_stream, &cmd)?;
     info!("Requested quotes streaming.");
 
-    let mut resp_buf = String::new();
-    match resp_reader.read_line(&mut resp_buf) {
-        Ok(0) => {
-            return Err(anyhow::Error::msg("Server closed connection."));
-        }
-        Ok(_) => match parse_command_response(&resp_buf) {
-            Ok(msg) => info!("Server response: {msg}"),
-            Err(msg) => {
-                is_running.store(false, Ordering::SeqCst);
-                return Err(anyhow::Error::msg(format!("Server response: {msg}")));
-            }
-        },
-        Err(e) => return Err(e.into()),
-    }
+    let (resp_event, resp_reader_thr) =
+        run_resp_reader(resp_reader, CancToken::clone(&app_canc_token));
+    proc_resp(AutoResetEvent::clone(&resp_event))?;
 
-    cmd_stream.set_nonblocking(true)?;
-    let health_checker_thr = start_health_checker(resp_reader, Arc::clone(&is_running));
     let mut pinger_thr: Option<JoinHandle<anyhow::Result<()>>> = None;
 
     let mut quote_buf = [0u8; STOCK_QUOTE_WIRED_STR_MAX_LEN + 1];
-    while is_running.load(Ordering::SeqCst) {
+    while !app_canc_token.is_canc_requested() {
         match quotes_sock.recv_from(&mut quote_buf) {
             Ok((size, ping_addr)) => match std::str::from_utf8(&quote_buf[..size]) {
                 Ok(msg) => {
                     if pinger_thr.is_none() {
-                        match start_pinger(
+                        match run_pinger(
                             quotes_sock.try_clone()?,
                             ping_addr,
-                            Arc::clone(&is_running),
+                            CancToken::clone(&app_canc_token),
                         ) {
                             Ok(thr) => pinger_thr = Some(thr),
                             Err(e) => {
-                                is_running.store(false, Ordering::SeqCst);
+                                app_canc_token.cancel();
                                 error!("Failed to start pinging: {e}.");
                                 break;
                             }
@@ -144,8 +131,9 @@ fn main() -> anyhow::Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = health_checker_thr.join().unwrap() {
-        return Err(e);
+    resp_reader_thr.join().unwrap(); // or _ = resp_reader_thr.join()?
+    if let Err(msg) = resp_event.get() {
+        return Err(anyhow::Error::msg(msg));
     }
 
     cmd_stream.shutdown(std::net::Shutdown::Both)?;
@@ -153,50 +141,69 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn proc_resp(resp_event: AutoResetEvent<Result<String, String>>) -> anyhow::Result<()> {
+    match resp_event.wait() {
+        Ok(msg) => {
+            info!("Server response: {msg}");
+            Ok(())
+        }
+        Err(msg) => return Err(anyhow::Error::msg(msg)),
+    }
+}
+
 fn send_command(stream: &mut TcpStream, cmd: &Command) -> std::io::Result<()> {
     stream.write_all(build_command_request(cmd).as_bytes())?;
     stream.flush()
 }
 
-fn start_health_checker(
+fn run_resp_reader(
     mut resp_reader: BufReader<TcpStream>,
-    is_running: Arc<AtomicBool>,
-) -> JoinHandle<anyhow::Result<()>> {
-    std::thread::spawn(move || {
-        loop {
-            match resp_reader.read(&mut [0u8; 1]) {
-                Ok(0) => {
-                    is_running.store(false, Ordering::SeqCst);
-                    return Err(anyhow::Error::msg("Server closed connection."));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if !is_running.load(Ordering::SeqCst) {
+    app_canc_token: CancToken,
+) -> (AutoResetEvent<Result<String, String>>, JoinHandle<()>) {
+    let empty_resp = "".to_owned();
+    let event = AutoResetEvent::new(Ok(empty_resp));
+    (
+        AutoResetEvent::clone(&event),
+        std::thread::spawn(move || {
+            let mut resp_buf = String::new();
+            loop {
+                match resp_reader.read_line(&mut resp_buf) {
+                    Ok(0) => {
+                        app_canc_token.cancel();
+                        event.set(Err("Server closed connection.".to_owned()));
                         break;
                     }
-                    std::thread::sleep(POLLING_INT);
+                    Ok(size) => {
+                        event.set(parse_command_response(&resp_buf[..size]));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if app_canc_token.is_canc_requested() {
+                            break;
+                        }
+                        std::thread::sleep(POLLING_INT);
+                    }
+                    Err(e) => {
+                        app_canc_token.cancel();
+                        event.set(Err(format!("Connection reset: {e}")));
+                        break;
+                    }
                 }
-                Err(e) => {
-                    is_running.store(false, Ordering::SeqCst);
-                    return Err(anyhow::Error::msg(format!("Connection reset: {e}")));
-                }
-                _ => {}
-            };
-        }
-        Ok(())
-    })
+            }
+        }),
+    )
 }
 
-fn start_pinger(
+fn run_pinger(
     ping_sock: UdpSocket,
     ping_addr: SocketAddr,
-    is_running: Arc<AtomicBool>,
+    app_canc_token: CancToken,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     info!("Started pinging {ping_addr}.");
     Ok(std::thread::spawn(move || {
         let timer = Instant::now();
         let mut last_ping = timer.elapsed();
         let mut consec_failed_pings_num = 0;
-        while is_running.load(Ordering::SeqCst) {
+        while !app_canc_token.is_canc_requested() {
             let from_start = timer.elapsed();
             if from_start - last_ping >= PING_INT {
                 match ping_sock.send_to(PING_REQ, ping_addr) {
@@ -204,7 +211,7 @@ fn start_pinger(
                     Err(e) => {
                         consec_failed_pings_num += 1;
                         if consec_failed_pings_num == FAILED_CONSEC_PINGS_MAX_NUM {
-                            is_running.store(false, Ordering::SeqCst);
+                            app_canc_token.cancel();
                             return Err(e).with_context(|| {
                                 format!("Failed {consec_failed_pings_num} consecutive pings.")
                             });

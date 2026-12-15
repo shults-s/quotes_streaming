@@ -5,6 +5,7 @@ use itertools::Itertools;
 use log::{error, info};
 use quotes_streaming::protocol::*;
 use quotes_streaming::quote::StockQuote;
+use quotes_streaming::sync::{AutoResetEvent, CancToken};
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
 use rand::RngExt;
@@ -25,8 +26,8 @@ const POLLING_INT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Parser)]
 struct ServerArgs {
-    #[arg(short, long, value_name = "ip:port", default_value = SERVER_DEFAULT_ADDR_STR)]
-    addr: SocketAddr,
+    #[arg(short = 'a', long, value_name = "ip:port", default_value = SERVER_DEFAULT_ADDR_STR)]
+    listen_addr: SocketAddr,
 
     #[arg(
         short = 'f',
@@ -38,7 +39,7 @@ struct ServerArgs {
 }
 
 struct StreamerDescr {
-    canc_token: Arc<AtomicBool>,
+    canc_token: CancToken,
     streamer_thr: JoinHandle<()>,
     health_checker_thr: JoinHandle<()>,
 }
@@ -64,33 +65,33 @@ fn main() -> anyhow::Result<()> {
         &args.tickers_file.display()
     );
 
-    let is_running = Arc::new(AtomicBool::new(true));
-    reg_sigint_handler(Arc::clone(&is_running))?;
+    let app_canc_token = CancToken::new();
+    reg_sigint_handler(CancToken::clone(&app_canc_token))?;
 
-    let listener = TcpListener::bind(args.addr)?;
+    let listener = TcpListener::bind(args.listen_addr)?;
     listener.set_nonblocking(true)?;
-    info!("Started listening commands on {}.", args.addr);
+    info!("Started listening commands on {}.", args.listen_addr);
 
     let clients = Arc::new(Mutex::new(Vec::<ClientDescr>::new()));
-    let clients_finalizer_thr =
-        start_clients_finalizer(Arc::clone(&clients), Arc::clone(&is_running));
+    let finalizer_thr =
+        run_clients_finalizer(Arc::clone(&clients), CancToken::clone(&app_canc_token));
 
     let quotes_gen_started: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let quotes_subs = Arc::new(Mutex::new(Vec::<mpsc::Sender<StockQuote>>::new()));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                let client = process_client(
+                let client = proc_client(
                     stream,
                     Arc::clone(&tickers_cat),
                     Arc::clone(&quotes_gen_started),
                     Arc::clone(&quotes_subs),
-                    Arc::clone(&is_running),
+                    CancToken::clone(&app_canc_token),
                 );
                 clients.lock().unwrap().push(client);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !is_running.load(Ordering::SeqCst) {
+                if app_canc_token.is_canc_requested() {
                     break;
                 }
                 std::thread::sleep(POLLING_INT);
@@ -101,7 +102,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    clients_finalizer_thr.join().unwrap();
+    finalizer_thr.join().unwrap();
     while let Some(descr) = clients.lock().unwrap().pop() {
         descr.client_thr.join().unwrap();
     }
@@ -111,13 +112,13 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn start_clients_finalizer(
+fn run_clients_finalizer(
     clients: Arc<Mutex<Vec<ClientDescr>>>,
-    is_running: Arc<AtomicBool>,
+    app_canc_token: CancToken,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut finished_idxs = Vec::new();
-        while is_running.load(Ordering::SeqCst) {
+        while !app_canc_token.is_canc_requested() {
             std::thread::sleep(POLLING_INT);
             finished_idxs.clear();
             let mut clients = clients.lock().unwrap();
@@ -128,29 +129,29 @@ fn start_clients_finalizer(
             }
             for idx in &finished_idxs {
                 let descr = clients.swap_remove(*idx);
-                _ = descr.client_thr.join();
+                descr.client_thr.join().unwrap();
             }
         }
     })
 }
 
-fn process_client(
+fn proc_client(
     cmd_stream: TcpStream,
     tickers_cat: Arc<TickerCatalog>,
     quotes_gen_started: Arc<AtomicBool>,
     quotes_subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
-    is_running: Arc<AtomicBool>,
+    app_canc_token: CancToken,
 ) -> ClientDescr {
     let is_finished = Arc::new(AtomicBool::new(false));
     ClientDescr {
         is_finished: Arc::clone(&is_finished),
         client_thr: std::thread::spawn(move || {
-            if let Err(e) = process_client_impl(
+            if let Err(e) = proc_client_impl(
                 cmd_stream,
                 tickers_cat,
                 quotes_gen_started,
                 quotes_subs,
-                is_running,
+                app_canc_token,
             ) {
                 error!("Failed to process connection: {e}");
             }
@@ -159,12 +160,12 @@ fn process_client(
     }
 }
 
-fn process_client_impl(
+fn proc_client_impl(
     mut cmd_stream: TcpStream,
     tickers_cat: Arc<TickerCatalog>,
     quotes_gen_started: Arc<AtomicBool>,
     quotes_subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
-    is_running: Arc<AtomicBool>,
+    app_canc_token: CancToken,
 ) -> anyhow::Result<()> {
     let client_addr = cmd_stream.peer_addr()?;
     let self_addr = cmd_stream.local_addr()?;
@@ -180,27 +181,27 @@ fn process_client_impl(
                 info!("{client_addr}: Connection closed.");
                 break;
             }
-            Ok(_) => {
-                let resp = process_cmd(
-                    self_addr,
+            Ok(size) => {
+                let resp = proc_command(
+                    self_addr.ip(),
                     client_addr,
-                    &req,
+                    &req[..size],
                     &tickers_cat,
                     &quotes_gen_started,
                     &quotes_subs,
                     &mut quotes_streamer,
-                    &is_running,
+                    &app_canc_token,
                 )?;
                 cmd_stream.write_all(resp.as_bytes())?;
                 cmd_stream.flush()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Some(descr) = &quotes_streamer {
-                    if descr.canc_token.load(Ordering::SeqCst) {
+                    if descr.canc_token.is_canc_requested() {
                         break;
                     }
-                    if !is_running.load(Ordering::SeqCst) {
-                        descr.canc_token.store(true, Ordering::SeqCst);
+                    if app_canc_token.is_canc_requested() {
+                        descr.canc_token.cancel();
                     }
                 }
                 std::thread::sleep(POLLING_INT);
@@ -221,15 +222,15 @@ fn process_client_impl(
     Ok(())
 }
 
-fn process_cmd(
-    self_addr: SocketAddr,
+fn proc_command(
+    self_ip: IpAddr,
     client_addr: SocketAddr,
-    req: &String,
+    req: &str,
     tickers_cat: &Arc<TickerCatalog>,
     quotes_gen_started: &Arc<AtomicBool>,
     quotes_subs: &Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     quotes_streamer: &mut Option<StreamerDescr>,
-    is_running: &Arc<AtomicBool>,
+    app_canc_token: &CancToken,
 ) -> anyhow::Result<String> {
     let cmd = parse_command_request(&req, &tickers_cat);
     let res = match cmd {
@@ -243,17 +244,17 @@ fn process_cmd(
                 quotes_addr
             );
             if !quotes_gen_started.load(Ordering::SeqCst) {
-                start_quotes_generator(
+                run_quotes_generator(
                     Arc::clone(&quotes_subs),
                     Arc::clone(&tickers_cat),
-                    Arc::clone(&is_running),
+                    CancToken::clone(&app_canc_token),
                 );
                 quotes_gen_started.store(true, Ordering::SeqCst);
             }
             if quotes_streamer.is_some() {
                 Err("Streaming is already in progress.".into())
             } else {
-                match start_quotes_streamer(self_addr.ip(), client_addr, quotes_addr, tickers) {
+                match start_quotes_streamer(self_ip, client_addr, quotes_addr, tickers) {
                     Ok((tx, descr)) => {
                         quotes_subs.lock().unwrap().push(tx);
                         *quotes_streamer = Some(descr);
@@ -268,6 +269,9 @@ fn process_cmd(
         Ok(Command::Stop) => {
             info!("{client_addr}: Requested streaming termination.");
             if let Some(descr) = quotes_streamer.take() {
+                // TODO: This call actually finishes processing the client anyway.
+                // If it becomes necessary to make a stream-stop cycle without reconnecting,
+                // it will be necessary to modify it.
                 stop_quotes_streamer(descr);
                 Ok(())
             } else {
@@ -282,16 +286,16 @@ fn process_cmd(
     Ok(build_command_response(&res))
 }
 
-fn start_quotes_generator(
+fn run_quotes_generator(
     subs: Arc<Mutex<Vec<mpsc::Sender<StockQuote>>>>,
     tickers_cat: Arc<TickerCatalog>,
-    is_running: Arc<AtomicBool>,
+    app_canc_token: CancToken,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         info!("Started generating quotes.");
         let mut dead_sub_idxs = Vec::new();
         let mut rng = rand::rng();
-        while is_running.load(Ordering::SeqCst) {
+        while !app_canc_token.is_canc_requested() {
             let quote = gen_quote(tickers_cat.get_one(), &mut rng);
             send_quote(&quote, &subs, &mut dead_sub_idxs);
             std::thread::sleep(QUOTES_GEN_INT);
@@ -339,24 +343,26 @@ fn start_quotes_streamer(
     let quotes_sock = UdpSocket::bind(SocketAddr::new(from_ip, AUTO_ASSIGN_PORT))?;
     let health_check_sock = quotes_sock.try_clone()?;
     health_check_sock.set_nonblocking(true)?;
-
     info!("{client_addr}: Started streaming quotes to {quotes_addr}.");
 
     let (tx, rx) = mpsc::channel();
-    let canc_token = Arc::new(AtomicBool::new(false));
-    let streamer_thr = run_streamer(
+    let canc_token = CancToken::new();
+    let first_datagram_sent = AutoResetEvent::new(());
+    let streamer_thr = run_quotes_streamer(
         rx,
         quotes_sock,
         client_addr,
         quotes_addr,
         tickers,
-        Arc::clone(&canc_token),
+        AutoResetEvent::clone(&first_datagram_sent),
+        CancToken::clone(&canc_token),
     );
     let health_checker_thr = run_health_checker(
         health_check_sock,
         client_addr,
         quotes_addr,
-        Arc::clone(&canc_token),
+        AutoResetEvent::clone(&first_datagram_sent),
+        CancToken::clone(&canc_token),
     );
     Ok((
         tx,
@@ -369,7 +375,7 @@ fn start_quotes_streamer(
 }
 
 fn stop_quotes_streamer(descr: StreamerDescr) {
-    descr.canc_token.store(true, Ordering::SeqCst);
+    descr.canc_token.cancel();
     descr.streamer_thr.join().unwrap();
     descr.health_checker_thr.join().unwrap();
 }
@@ -378,24 +384,26 @@ fn run_health_checker(
     health_check_sock: UdpSocket,
     client_addr: SocketAddr,
     quotes_addr: SocketAddr,
-    canc_token: Arc<AtomicBool>,
+    first_quote_sent_event: AutoResetEvent<()>,
+    canc_token: CancToken,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        first_quote_sent_event.wait();
         let timer = Instant::now();
-        let mut last_ping = timer.elapsed();
+        let mut last_ping_time = timer.elapsed();
         let mut ping_buf = [0u8; PING_REQ.len()];
-        while !canc_token.load(Ordering::SeqCst) {
-            let from_start = timer.elapsed();
+        while !canc_token.is_canc_requested() {
+            let time_from_start = timer.elapsed();
             match health_check_sock.recv_from(&mut ping_buf) {
                 Ok((size, ping_addr)) => {
                     if ping_addr == quotes_addr && ping_buf[..size].eq(PING_REQ) {
-                        last_ping = from_start;
+                        last_ping_time = time_from_start;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if from_start - last_ping > PING_TIMEOUT {
+                    if time_from_start - last_ping_time > PING_TIMEOUT {
                         error!("{client_addr}: Health check timed out.");
-                        canc_token.store(true, Ordering::SeqCst);
+                        canc_token.cancel();
                     }
                     std::thread::sleep(POLLING_INT);
                 }
@@ -405,15 +413,17 @@ fn run_health_checker(
     })
 }
 
-fn run_streamer(
+fn run_quotes_streamer(
     rx: mpsc::Receiver<StockQuote>,
     quotes_sock: UdpSocket,
     client_addr: SocketAddr,
     quotes_addr: SocketAddr,
     tickers: HashSet<String>,
-    canc_token: Arc<AtomicBool>,
+    first_quote_sent_event: AutoResetEvent<()>,
+    canc_token: CancToken,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        let mut first_datagram_sent = false;
         loop {
             match rx.try_recv() {
                 Ok(quote) => {
@@ -423,10 +433,13 @@ fn run_streamer(
                     let quote = quote.to_wire_line();
                     if let Err(e) = quotes_sock.send_to(quote.as_bytes(), quotes_addr) {
                         error!("{client_addr}: Failed to send quote: {e}");
+                    } else if !first_datagram_sent {
+                        first_quote_sent_event.set(());
+                        first_datagram_sent = true;
                     }
                 }
                 Err(TryRecvError::Empty) => {
-                    if canc_token.load(Ordering::SeqCst) {
+                    if canc_token.is_canc_requested() {
                         break;
                     }
                     std::thread::sleep(QUOTES_GEN_INT);
