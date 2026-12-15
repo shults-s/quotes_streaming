@@ -125,6 +125,13 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // FOR_REVIEWER:
+    // Throughout this text, I intentionally call .unwrap() on threads and mutexes.
+    // If a thread panics,
+    // I would prefer for the entire application to crash (in this particular task).
+    // Could you please clarify the reasonable limits for this approach — specifically,
+    // when should one begin implementing proper error handling for mutexes,
+    // and in what cases can it be omitted?
     if let Some(thr) = pinger_thr
         && let Err(e) = thr.join().unwrap()
     {

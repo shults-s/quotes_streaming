@@ -243,6 +243,14 @@ fn proc_command(
                 tickers.iter().join(", "),
                 quotes_addr
             );
+            // FOR_REVIEWER:
+            // I didn't bother saving the thread handle here.
+            // As far as I know, a detached thread is aborted when "main" terminates;
+            // in such a case, the destructors for any resources it owns are not called,
+            // so if a thread holds "unmanaged" resources, they will not be released.
+            // This particular thread does not hold any such resources,
+            // so joining it is not strictly necessary.
+            // Please let me know if I'm mistaken or if this is considered bad practice.
             if !quotes_gen_started.load(Ordering::SeqCst) {
                 run_quotes_generator(
                     Arc::clone(&quotes_subs),
