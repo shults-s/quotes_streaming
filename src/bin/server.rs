@@ -4,7 +4,7 @@ use clap::Parser;
 use itertools::Itertools;
 use log::{error, info};
 use quotes_streaming::protocol::*;
-use quotes_streaming::quote::StockQuote;
+use quotes_streaming::quote::{StockQuote, StockQuoteError};
 use quotes_streaming::sync::{AutoResetEvent, CancToken};
 use quotes_streaming::tickers::TickerCatalog;
 use quotes_streaming::utils::reg_sigint_handler;
@@ -304,8 +304,10 @@ fn run_quotes_generator(
         let mut dead_sub_idxs = Vec::new();
         let mut rng = rand::rng();
         while !app_canc_token.is_canc_requested() {
-            let quote = gen_quote(tickers_cat.get_one(), &mut rng);
-            send_quote(&quote, &subs, &mut dead_sub_idxs);
+            match gen_quote(tickers_cat.get_one(), &mut rng) {
+                Ok(quote) => send_quote(&quote, &subs, &mut dead_sub_idxs),
+                Err(e) => error!("Bad quote: {e}"),
+            }
             std::thread::sleep(QUOTES_GEN_INT);
         }
         info!("Stopped generating quotes.");
@@ -331,7 +333,7 @@ fn send_quote(
     }
 }
 
-fn gen_quote(ticker: String, rng: &mut ThreadRng) -> StockQuote {
+fn gen_quote(ticker: String, rng: &mut ThreadRng) -> Result<StockQuote, StockQuoteError> {
     let price = rng.random::<f64>().abs();
     let (price, volume) = match ticker.as_str() {
         "AAPL" | "AMD" | "AMZN" | "GOOG" | "INTC" | "MSFT" | "NVDA" => {
@@ -339,7 +341,7 @@ fn gen_quote(ticker: String, rng: &mut ThreadRng) -> StockQuote {
         }
         _ => (price * 10.0 + 1.0, rng.random_range(100..1100)),
     };
-    StockQuote::new(ticker, price, volume, Utc::now()).unwrap()
+    StockQuote::new(ticker, price, volume, Utc::now())
 }
 
 fn start_quotes_streamer(
