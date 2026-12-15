@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use regex::regex;
 use std::fmt::Display;
 use std::num::{ParseFloatError, ParseIntError};
 use thiserror::Error;
@@ -52,6 +53,28 @@ impl Display for StockQuote {
     }
 }
 
+pub fn validate_ticker(ticker: &str) -> Result<(), StockQuoteError> {
+    if ticker.is_empty() {
+        return Err(StockQuoteError::EmptyTicker);
+    }
+
+    if ticker.len() > STOCK_QUOTE_TICKER_MAX_LEN {
+        return Err(StockQuoteError::InvalidFieldValue(format!(
+            "Ticker length '{}' is outside of range 1..={STOCK_QUOTE_TICKER_MAX_LEN}.",
+            ticker.len()
+        )));
+    }
+
+    if !regex!(r"^[A-Z0-9\.\-/]+$").is_match(&ticker) {
+        return Err(StockQuoteError::InvalidFieldValue(format!(
+            "Ticker '{}' contains characters out of permitted A-Z, 0-9, ., -, /.",
+            ticker
+        )));
+    }
+
+    Ok(())
+}
+
 impl StockQuote {
     pub fn new(
         ticker: String,
@@ -59,22 +82,13 @@ impl StockQuote {
         volume: u32,
         time: DateTime<Utc>,
     ) -> Result<Self, StockQuoteError> {
-        if ticker.is_empty() {
-            return Err(StockQuoteError::EmptyTicker);
-        }
-
-        if ticker.len() > STOCK_QUOTE_TICKER_MAX_LEN {
-            return Err(StockQuoteError::InvalidFieldValue(format!(
-                "Ticker length '{}' is outside of range 1..={STOCK_QUOTE_TICKER_MAX_LEN}.",
-                ticker.len()
-            )));
-        }
-
         if price < 0.0 || price > STOCK_QUOTE_MAX_PRICE {
             return Err(StockQuoteError::InvalidFieldValue(format!(
                 "Price '{price:.2}' is outside of range 0..={STOCK_QUOTE_MAX_PRICE}."
             )));
         }
+
+        validate_ticker(&ticker)?;
 
         Ok(Self {
             ticker,

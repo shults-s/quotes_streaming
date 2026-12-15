@@ -1,3 +1,4 @@
+use crate::quote::validate_ticker;
 use indexmap::IndexSet;
 use rand::RngExt;
 use rand::seq::IteratorRandom;
@@ -36,7 +37,7 @@ impl TickerCatalog {
             .filter_map(|line_res| match line_res {
                 Ok(ticker) => {
                     let ticker = ticker.trim();
-                    if ticker.is_empty() {
+                    if validate_ticker(&ticker).is_err() {
                         None
                     } else {
                         Some(Ok(ticker.into()))
