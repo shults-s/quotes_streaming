@@ -224,7 +224,7 @@ fn proc_client_impl(
 
 #[expect(clippy::too_many_arguments)]
 fn proc_command(
-    srv_ip: IpAddr,
+    self_ip: IpAddr,
     client_addr: SocketAddr,
     req: &str,
     tickers_cat: &Arc<TickerCat>,
@@ -263,7 +263,7 @@ fn proc_command(
             if quotes_streamer.is_some() {
                 Err("Streaming is already in progress.".into())
             } else {
-                match start_quotes_streamer(srv_ip, client_addr, quotes_addr, tickers) {
+                match start_quotes_streamer(self_ip, client_addr, quotes_addr, tickers) {
                     Ok((tx, descr)) => {
                         quotes_subs.lock().unwrap().push(tx);
                         *quotes_streamer = Some(descr);

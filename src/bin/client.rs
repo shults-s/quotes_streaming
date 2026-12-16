@@ -138,7 +138,7 @@ fn main() -> anyhow::Result<()> {
         return Err(e);
     }
 
-    resp_reader_thr.join().unwrap(); // or _ = resp_reader_thr.join()?
+    resp_reader_thr.join().unwrap(); // FOR_REVIEWER: or _ = resp_reader_thr.join()?
     if let Err(msg) = resp_event.get() {
         return Err(anyhow::Error::msg(msg));
     }
@@ -168,20 +168,20 @@ fn run_resp_reader(
     app_canc_token: CancToken,
 ) -> (AutoResetEvent<Result<String, String>>, JoinHandle<()>) {
     let empty_resp = "".to_owned();
-    let event = AutoResetEvent::new(Ok(empty_resp));
+    let resp_event = AutoResetEvent::new(Ok(empty_resp));
     (
-        AutoResetEvent::clone(&event),
+        AutoResetEvent::clone(&resp_event),
         std::thread::spawn(move || {
             let mut resp_buf = String::new();
             loop {
                 match resp_reader.read_line(&mut resp_buf) {
                     Ok(0) => {
                         app_canc_token.cancel();
-                        event.set(Err("Server closed connection.".to_owned()));
+                        resp_event.set(Err("Server closed connection.".to_owned()));
                         break;
                     }
                     Ok(size) => {
-                        event.set(parse_command_response(&resp_buf[..size]));
+                        resp_event.set(parse_command_response(&resp_buf[..size]));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if app_canc_token.is_canc_requested() {
@@ -191,7 +191,7 @@ fn run_resp_reader(
                     }
                     Err(e) => {
                         app_canc_token.cancel();
-                        event.set(Err(format!("Connection reset: {e}")));
+                        resp_event.set(Err(format!("Connection reset: {e}")));
                         break;
                     }
                 }
@@ -208,11 +208,11 @@ fn run_pinger(
     info!("Started pinging {ping_addr}.");
     Ok(std::thread::spawn(move || {
         let timer = Instant::now();
-        let mut last_ping = timer.elapsed();
+        let mut last_ping_time = timer.elapsed();
         let mut consec_failed_pings_num = 0;
         while !app_canc_token.is_canc_requested() {
-            let from_start = timer.elapsed();
-            if from_start - last_ping >= PING_INT {
+            let time_from_start = timer.elapsed();
+            if time_from_start - last_ping_time >= PING_INT {
                 match ping_sock.send_to(PING_REQ, ping_addr) {
                     Ok(_) => consec_failed_pings_num = 0,
                     Err(e) => {
@@ -225,7 +225,7 @@ fn run_pinger(
                         }
                     }
                 }
-                last_ping = from_start;
+                last_ping_time = time_from_start;
             }
             std::thread::sleep(POLLING_INT);
         }

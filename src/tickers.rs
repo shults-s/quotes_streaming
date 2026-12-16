@@ -95,15 +95,15 @@ mod tests {
 
     #[test]
     fn test_ticker_cat_load_valid() {
-        let src = Cursor::new("AMD\nAMZN\n\nBRK.A\nAMD\n");
+        let src = Cursor::new("AMD\nA\n\nBRK.A\nAMD\n");
         let cat = TickerCat::load(src);
 
         assert!(cat.is_ok());
 
         let cat = cat.unwrap();
         assert_eq!(cat.len(), 3);
+        assert!(cat.has_ticker("A"));
         assert!(cat.has_ticker("AMD"));
-        assert!(cat.has_ticker("AMZN"));
         assert!(cat.has_ticker("BRK.A"));
     }
 
